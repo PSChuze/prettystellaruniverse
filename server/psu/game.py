@@ -619,6 +619,7 @@ async def session(reader, writer, port):
                                     presence.online(me)             # partner card holders: online flag
                                     admin.welcome(me)               # the current notice as a ticker
                                     helpdesk.deliver_later(me)      # staff answers sent while offline
+                                    social.offer_later(me)          # partner cards offered from the website
                                 area = (LOBBY["quest"], LOBBY["zone"], LOBBY["map"])
                                 me.raw, me.area, me.entry, me.areanb, me.state = raw, area, LOBBY["entry"], 2, state
                                 me.slot = slot
@@ -1411,6 +1412,7 @@ async def session(reader, writer, port):
                                     rec = social.card_record(sender, game=me.game)
                                     social.store_card(me.gid, card_slot, rec)
                                     await send(social.c1509_slot(me, card_slot, rec), f"0x1509 card slot {card_slot}")
+                            social.card_answered(me, sender)
                         elif cmd == 0x1508 and len(body) >= 0x28 + 0x1D4:
                             card_slot, = struct.unpack_from("<h", body, 0x24)
                             if card_slot >= 0:

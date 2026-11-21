@@ -8,6 +8,9 @@ login_keys  the 4-byte key login.py issues and game.py checks on 0x020D (single 
 characters  per GID and slot: the client's own 0x0D02 body (looks, name, class) + a JSON progression
             state (level, EXP, meseta, inventory, ...)
 cards, mail, blacklist   the social data (psu/social.py), one row per entry
+card_offers a partner card offered from the OpenLobby website (login.py link_friend_request): from one character
+            to another, shown to the receiving character on its next lobby load (social.offer_later) and removed
+            once it answers
 clears      one row per mission clear: disc, universe, quest, clear time, rank, score, kills, and the party as
             [[gid, slot, name], ...] (the characters in the mission when it cleared); the boards read it (psu/board.py)
 
@@ -42,6 +45,9 @@ CREATE TABLE IF NOT EXISTS characters (
 CREATE TABLE IF NOT EXISTS cards (gid INTEGER NOT NULL, slot INTEGER NOT NULL, rec BLOB NOT NULL, PRIMARY KEY (gid, slot));
 CREATE TABLE IF NOT EXISTS mail (id INTEGER PRIMARY KEY AUTOINCREMENT, gid INTEGER NOT NULL, rec BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS blacklist (gid INTEGER NOT NULL, who INTEGER NOT NULL, entry BLOB NOT NULL, PRIMARY KEY (gid, who));
+CREATE TABLE IF NOT EXISTS card_offers (id INTEGER PRIMARY KEY AUTOINCREMENT, from_gid INTEGER NOT NULL,
+    from_slot INTEGER NOT NULL, to_gid INTEGER NOT NULL, to_slot INTEGER NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS card_offers_to ON card_offers (to_gid, to_slot, id);
 CREATE TABLE IF NOT EXISTS account_resets (gid INTEGER PRIMARY KEY, created REAL NOT NULL, by TEXT);
 CREATE TABLE IF NOT EXISTS bans (gid INTEGER PRIMARY KEY, until REAL NOT NULL, reason TEXT, by TEXT, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS clears (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, game TEXT NOT NULL,
@@ -228,6 +234,8 @@ class DB:
             for table in ("characters", "cards", "mail", "blacklist", "bans", "login_keys", "account_resets",
                           "accounts"):
                 n[table] = self.c.execute(f"DELETE FROM {table} WHERE gid = ?", (row[1],)).rowcount
+            n["card_offers"] = self.c.execute("DELETE FROM card_offers WHERE from_gid = ? OR to_gid = ?",
+                                              (row[1], row[1])).rowcount
         self.audit("delete", row[0], row[1], by=by, removed=n)
         return row[0], row[1], n
 
@@ -285,6 +293,9 @@ class DB:
         self.c.execute("INSERT INTO characters (gid, slot, name, raw, state, created) VALUES (?, ?, ?, ?, '{}', ?) "
                        "ON CONFLICT (gid, slot) DO UPDATE SET name = excluded.name, raw = excluded.raw, state = '{}'",
                        (gid, slot, name, raw, time.time()))
+        # a new character in the slot: the website's partner card offers were for the one it replaced
+        self.c.execute("DELETE FROM card_offers WHERE (from_gid = ? AND from_slot = ?) OR (to_gid = ? AND to_slot = ?)",
+                       (gid, slot, gid, slot))
 
     def save_look(self, gid, slot, name, raw):
         """Lumilass: new appearance, the stored state kept (save_character's upsert resets it)."""
@@ -346,6 +357,34 @@ class DB:
             self.c.execute("DELETE FROM blacklist WHERE gid = ? AND who = ?", (gid, who))
         else:
             self.c.execute("INSERT OR REPLACE INTO blacklist VALUES (?, ?, ?)", (gid, who, entry))
+
+    def character_rows(self, gid):
+        """[(slot, name, raw, state)] for this account's named characters, by slot."""
+        rows = self.c.execute("SELECT slot, name, raw, state FROM characters WHERE gid = ? AND name IS NOT NULL "
+                              "AND name != '' ORDER BY slot", (gid,)).fetchall()
+        return [(s, n, bytes(r), json.loads(st or "{}")) for s, n, r, st in rows]
+
+    def card_offers(self, gid=None, to_gid=None):
+        """[(id, from_gid, from_slot, to_gid, to_slot)] of the offers waiting that `gid` sent or `to_gid`
+        received, oldest first."""
+        if gid is not None:
+            q, args = "from_gid = ?", (gid,)
+        else:
+            q, args = "to_gid = ?", (to_gid,)
+        return self.c.execute(f"SELECT id, from_gid, from_slot, to_gid, to_slot FROM card_offers WHERE {q} ORDER BY id",
+                              args).fetchall()
+
+    def offer_card(self, from_gid, from_slot, to_gid, to_slot):
+        return self.c.execute("INSERT INTO card_offers (from_gid, from_slot, to_gid, to_slot, created) "
+                              "VALUES (?, ?, ?, ?, ?)", (from_gid, from_slot, to_gid, to_slot, time.time())).lastrowid
+
+    def next_card_offer(self, to_gid, to_slot):
+        """The oldest offer waiting for this character, or None."""
+        return self.c.execute("SELECT id, from_gid, from_slot FROM card_offers WHERE to_gid = ? AND to_slot = ? "
+                              "ORDER BY id LIMIT 1", (to_gid, to_slot)).fetchone()
+
+    def drop_card_offer(self, oid):
+        self.c.execute("DELETE FROM card_offers WHERE id = ?", (oid,))
 
     # --- one-time import of the older JSON files -----------------------------------------------------
 

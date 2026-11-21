@@ -19,7 +19,9 @@ Cards   C>S 1514 (+0x24 target) -> target S>C 1503 (0x287650, the sender's card 
         C>S 1508 (+0x24 slot, R; R+0x1C8 = 0 deletes). 1501 at load: +0x24 count, (R + u32 slot)*n.
         C>S 1506 -> S>C 1507 (+0x24 200 status bytes, 1 = online). R (0x1D4): name 0x40, race,
         gender, class, voice type, pitch, 3 zero, owner GID, 0x1C zero, comment 0xB0, memo 0xB0,
-        u8 1 valid, u8 per-card byte, u8 4, u8 char slot, 8 zero.
+        u8 1 valid, u8 per-card byte, u8 4, u8 char slot, 8 zero. Cards are kept per account (db cards), not per
+        character, and only the receiver keeps one: a card offer is not answered with the receiver's card.
+        A website offer (login.py link_friend_request) is the same 1503, shown later (offer_later).
 Mail    C>S 150B: +0x24 record (0x1AC: sender GID, serial, name at +8, text at +0x48, flags +0x19C),
         +0x1D0 count, +0x1D4 recipient GIDs -> S>C 150F (+0x24 count, records) to each recipient.
         C>S 150D mark read (+0x24 sender GID, +0x28 serial) -> S>C 150E same fields.
@@ -28,12 +30,14 @@ Black   C>S 1513: +0x24 u8 1 add / 0 remove, +0x28 GID, +0x2C name, +0x6C u16 u8
 View    C>S 0A07 (+0x24 target) -> S>C 0A07 (0x396680, size 0x6BC): +0x24 GID, equipment block
         (zeros, which is enough to close the client's wait).
 """
+import asyncio
 import struct
 
 from psu import db as dbm, games, progression, xgame
 from psu.area import map_for
 from psu.charload import APPEARANCE, CLASS, c1005_own_party
 from psu.login import packet
+from psu.world import WORLD
 
 ACC = bytes.fromhex("00011300")
 PLAYER_ID = bytes.fromhex("00011200")
@@ -231,6 +235,60 @@ def c1507_status(d, online):
         owner, = struct.unpack_from("<I", rec, 0x48)
         status[slot] = 1 if owner in online else 0
     return packet(0x1507, hdr(d) + bytes(status))
+
+
+# --- partner cards offered from the OpenLobby website ----------------------------------------------
+# login.py link_friend_request stores the offer (card_offers). The receiving character sees the game's own offer
+# (S>C 1503, as for C>S 1514) a few seconds after its lobby load, one at a time, and the offer is removed when
+# it answers (C>S 1504, game.py). Unanswered (logged out, or another card offered in between), it comes back
+# on the next lobby load.
+
+OFFER_DELAY = 12.0                  # seconds after the lobby load, after the news and staff answers
+
+
+class OfferedCard:
+    """The sender of a website offer, enough for card_record: it may be offline."""
+
+    def __init__(self, oid, gid, raw, game):
+        self.offer, self.gid, self.raw, self.game = oid, gid, raw, game
+
+
+def offer_card(p):
+    """Show online player p the oldest website offer for its character, unless a card offer is already open.
+    -> the offer id, or None."""
+    if p.gid in PENDING_CARD or p.raw is None:
+        return None
+    db = _db()
+    row = db.next_card_offer(p.gid, p.slot)
+    if row is None:
+        return None
+    oid, from_gid, from_slot = row
+    raw = db.characters(from_gid).get(from_slot)
+    if raw is None or db.banned(from_gid):
+        db.drop_card_offer(oid)
+        return offer_card(p)
+    st = db.char_state(from_gid, from_slot)
+    game = st.get("game") or (games.AOTI if (st.get("cls") or 0) >= 10 else games.PSU)    # as board.char_game
+    sender = OfferedCard(oid, from_gid, raw, game)
+    PENDING_CARD[p.gid] = sender
+    WORLD.relay(p, c1503_card(p, sender), "0x1503 card offered (website)")
+    return oid
+
+
+def offer_later(p, delay=None):
+    """Website offers a few seconds after p's lobby load (game.py, next to helpdesk.deliver_later)."""
+    def fire():
+        if WORLD.online.get(p.gid) is p:
+            offer_card(p)
+    asyncio.get_running_loop().call_later(OFFER_DELAY if delay is None else delay, fire)
+
+
+def card_answered(p, sender):
+    """p answered the card offer from `sender` (C>S 1504): a website offer is done, and the next one shows."""
+    oid = getattr(sender, "offer", None)
+    if oid is not None:
+        _db().drop_card_offer(oid)
+        offer_later(p, 2.0)
 
 
 # --- mail ------------------------------------------------------------------------------------------
